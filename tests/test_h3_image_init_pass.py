@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,10 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image
 
+mx.set_default_device(mx.cpu)
+if mx.default_device() != mx.cpu:
+    raise RuntimeError(f"Expected MLX CPU device before tensor work, got {mx.default_device()}")
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -28,8 +33,71 @@ from minimax_h3_mlx.config import TAG_TEXT, TAG_VIDEO  # noqa: E402
 from minimax_h3_mlx.dit import MiniMaxH3DiT  # noqa: E402
 from test_dit_smoke import tiny_config  # noqa: E402
 
+BASE_REV = "26010372"
+
+_PARITY_SUBPROCESS = """
+import hashlib, io, json, sys
+from contextlib import redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+dev = mx.default_device()
+assert dev == mx.cpu, f"expected cpu device, got {dev}"
+import numpy as np
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+sys.path.insert(0, str(root / "tests"))
+
+from minimax_h3_mlx import h3_image as H
+from minimax_h3_mlx.adaln import ModulationCache
+from minimax_h3_mlx.config import TAG_TEXT
+from minimax_h3_mlx.dit import MiniMaxH3DiT
+from minimax_h3_mlx.h3_image_vae import H3ImageVAE, h3_image_vae_config, decode_to_uint8
+from test_dit_smoke import tiny_config
+
+cfg = replace(tiny_config(), latents_dim=24, rope_inv_freq_len=2, audio_enabled=False)
+mx.random.seed(42)
+dit = MiniMaxH3DiT(cfg)
+mx.eval(dit.parameters())
+ts = mx.array(H.reference_timesteps(), dtype=mx.float32)
+cache = ModulationCache.build(dit, ts, dtype=mx.bfloat16)
+heads = (mx.random.normal((6, 96, cfg.hidden_size)) * 0.02, mx.zeros((6, 96)))
+cond = mx.random.normal((1, 5, cfg.text_dim))
+tags = np.full(5, TAG_TEXT, dtype=np.int64)
+buf = io.StringIO()
+with redirect_stdout(buf):
+    lat = H.denoise_h3_image(dit, cond, tags, 64, 64, cache, heads, seed=7301, verbose=True)
+mx.eval(lat)
+lat_sha = hashlib.sha256(np.asarray(lat).tobytes()).hexdigest()
+
+vae_cfg = h3_image_vae_config({
+    "latent_channels": 24,
+    "latents_mean": [0.1 * i for i in range(24)],
+    "latents_std": [1.0 + 0.1 * i for i in range(24)],
+    "vit_decoder_kwargs": {"dim_head": 64, "heads": 2, "num_layers": 2, "rope_dim_ratio": 0.5,
+                           "rope_theta": 100.0, "num_register_tokens": 4},
+})
+mx.random.seed(43)
+vae = H3ImageVAE(vae_cfg)
+img = decode_to_uint8(vae, lat)
+img_sha = hashlib.sha256(img.tobytes()).hexdigest()
+first_log = buf.getvalue().splitlines()[0] if buf.getvalue().splitlines() else ""
+print(json.dumps({"device": str(dev), "lat_sha": lat_sha, "img_sha": img_sha, "first_log": first_log}))
+"""
+
+
+def _assert_cpu_device() -> str:
+    mx.set_default_device(mx.cpu)
+    dev = mx.default_device()
+    if dev != mx.cpu:
+        raise AssertionError(f"Expected MLX CPU device, got {dev}")
+    return str(dev)
+
 
 def _tiny(seed: int = 0):
+    _assert_cpu_device()
     cfg = replace(tiny_config(), latents_dim=24, rope_inv_freq_len=2, audio_enabled=False)
     mx.random.seed(seed)
     dit = MiniMaxH3DiT(cfg)
@@ -41,6 +109,11 @@ def _tiny(seed: int = 0):
 
 
 class TestInitPassDenoise(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        dev = _assert_cpu_device()
+        print(f"test_h3_image_init_pass device: {dev}", flush=True)
+
     def test_init_image_is_64x64_black_rgb(self):
         im = H.init_conditioning_image()
         self.assertEqual(im.mode, "RGB")
@@ -49,7 +122,37 @@ class TestInitPassDenoise(unittest.TestCase):
         self.assertEqual(arr.shape, (64, 64, 3))
         self.assertEqual(int(arr.max()), 0)
 
+    def test_default_off_is_bit_identical_to_base_26010372_on_cpu(self):
+        dev = _assert_cpu_device()
+        chk = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", f"{BASE_REV}^{{commit}}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if chk.returncode != 0:
+            self.fail(f"base commit {BASE_REV} not reachable from {ROOT}: {chk.stderr.strip()}")
+        with tempfile.TemporaryDirectory(prefix="h3-init-base-") as td:
+            base_wt = Path(td) / f"base-{BASE_REV}"
+            base_wt.mkdir()
+            p_arch = subprocess.Popen(["git", "-C", str(ROOT), "archive", BASE_REV], stdout=subprocess.PIPE)
+            try:
+                subprocess.run(["tar", "-x", "-C", str(base_wt)], stdin=p_arch.stdout, check=True)
+            finally:
+                if p_arch.stdout is not None:
+                    p_arch.stdout.close()
+                if p_arch.wait() != 0:
+                    self.fail(f"git archive {BASE_REV} failed")
+            out_base = json.loads(subprocess.check_output([sys.executable, "-B", "-c", _PARITY_SUBPROCESS, str(base_wt)], text=True))
+            out_cand = json.loads(subprocess.check_output([sys.executable, "-B", "-c", _PARITY_SUBPROCESS, str(ROOT)], text=True))
+        self.assertEqual(out_base["device"], str(mx.Device(mx.cpu)))
+        self.assertEqual(out_cand["device"], str(mx.Device(mx.cpu)))
+        self.assertEqual(out_base["device"], dev)
+        self.assertEqual(out_base["lat_sha"], out_cand["lat_sha"])
+        self.assertEqual(out_base["img_sha"], out_cand["img_sha"])
+        self.assertEqual(out_base["first_log"], out_cand["first_log"])
+        print(f"real-base parity ({BASE_REV} vs HEAD) device={out_cand['device']} lat={out_cand['lat_sha'][:16]} img={out_cand['img_sha'][:16]}", flush=True)
+
     def test_default_off_is_bit_identical_and_logs_unchanged(self):
+        _assert_cpu_device()
         cfg, dit, cache, heads = _tiny(seed=11)
         mx.random.seed(12)
         cond = mx.random.normal((1, 5, cfg.text_dim))
