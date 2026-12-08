@@ -52,6 +52,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dit-resident-gb", type=float, default=None,
                     help="with lowmem: GB of DiT blocks kept in memory (the rest stream)")
     ap.add_argument("--latents-out", default=None, help="save the final latents (.npy) for exactness checks")
+    ap.add_argument("--init-pass", action="store_true",
+                    help="alternate initial conditioning for text-to-image")
     args = ap.parse_args(argv)
     if not args.prompt.strip():
         raise SystemExit("a prompt is required")
@@ -81,7 +83,7 @@ def main(argv=None) -> int:
     started = time.perf_counter()
     image = runner.generate(args.prompt, width, height, seed=args.seed,
                             min_generation_area=None if args.no_canvas else DEFAULT_MIN_GENERATION_AREA,
-                            references=references)
+                            references=references, init_pass=args.init_pass)
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(image).save(out)

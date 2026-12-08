@@ -199,6 +199,13 @@ def reference_timesteps(sigmas=SAMPLE_SIGMAS) -> list[float]:
     return sorted({float(v) for v in sched.timesteps.tolist()} | {float(np.float32(REFERENCE_LEVEL))})
 
 
+def init_conditioning_image():
+    """Small neutral RGB canvas for the optional step-0 text-to-image pass."""
+    from PIL import Image
+
+    return Image.new("RGB", (64, 64), (0, 0, 0))
+
+
 def denoise_h3_image(
     dit,
     cond: mx.array,
@@ -215,6 +222,8 @@ def denoise_h3_image(
     on_step=None,
     reference_rows: mx.array | None = None,
     reference_grids: tuple = (),
+    init_cond: mx.array | None = None,
+    init_text_tags: np.ndarray | None = None,
 ) -> mx.array:
     """Run the 6-forward loop. Returns normalised latents ``(1, C, 1, H', W')`` (float32).
 
@@ -232,10 +241,18 @@ def denoise_h3_image(
     grids = tuple((int(h), int(w)) for h, w in reference_grids)
     if (reference_rows is None) != (not grids):
         raise ValueError("reference rows and reference grids must be given together")
+    if (init_cond is None) != (init_text_tags is None):
+        raise ValueError("init_cond and init_text_tags must be given together")
+    if init_cond is not None and reference_rows is not None:
+        raise ValueError("init_cond is text-to-image only")
     layout = build_packed_sequence(text_tags, 1, lh, lw, 0, patch, (), reference_grids=grids)
     n_cond = layout.num_condition_video_rows
     if reference_rows is not None and int(reference_rows.shape[0]) != n_cond:
         raise ValueError(f"{reference_rows.shape[0]} reference rows for a layout of {n_cond}")
+    init_layout = (
+        build_packed_sequence(init_text_tags, 1, lh, lw, 0, patch, (), reference_grids=())
+        if init_cond is not None else None
+    )
     if verbose:
         print(f"canvas {width}x{height}: {layout.sequence_length:,} rows "
               f"({len(text_tags):,} text, {n_cond:,} reference, "
@@ -266,6 +283,17 @@ def denoise_h3_image(
         except KeyError as exc:
             raise ValueError(f"timestep {exc} is not in the AdaLN cache {table}: wrong cache for this schedule") from exc
         plan.append(mx.array(idx[np.array(inverse)].astype(np.int32)))
+    init_plan = None
+    init_embeds = None
+    if init_layout is not None:
+        t0 = float(sched.timesteps.tolist()[0])
+        distinct, inverse = build_row_timesteps(init_layout, t0, t0, float(np.float32(REFERENCE_LEVEL)), 1.0)
+        try:
+            idx = np.array([lookup[float(v)] for v in np.array(distinct)], dtype=np.int32)
+        except KeyError as exc:
+            raise ValueError(f"timestep {exc} is not in the AdaLN cache {table}: wrong cache for this schedule") from exc
+        init_plan = mx.array(idx[np.array(inverse)].astype(np.int32))
+        init_embeds = init_cond.astype(mx.bfloat16)
     timestep_table = modulation_cache.timesteps
 
     dit.pdd_heads = heads
@@ -276,10 +304,13 @@ def denoise_h3_image(
             started = time.perf_counter()
             dit.pdd_step = i
             packed = video_rows if anchors is None else mx.concatenate([anchors, video_rows])
+            step_layout = init_layout if (i == 0 and init_layout is not None) else layout
+            step_plan = init_plan if (i == 0 and init_plan is not None) else plan[i]
+            step_embeds = init_embeds if (i == 0 and init_embeds is not None) else embeds
             video_pred, _ = dit(
-                packed[None].astype(mx.bfloat16), audio_rows[None].astype(mx.bfloat16), embeds,
-                timestep_table, plan[i], layout.token_tags, layout.position_ids,
-                layout.video_indices, layout.audio_indices, layout.text_indices,
+                packed[None].astype(mx.bfloat16), audio_rows[None].astype(mx.bfloat16), step_embeds,
+                timestep_table, step_plan, step_layout.token_tags, step_layout.position_ids,
+                step_layout.video_indices, step_layout.audio_indices, step_layout.text_indices,
                 modulation_cache=modulation_cache,
             )
             video_rows = sched.step(video_pred[0][n_cond:].astype(mx.float32), float(t), video_rows)
@@ -579,7 +610,7 @@ class H3ImageRunner:
 
     def generate(self, prompt: str, width: int, height: int, seed: int = 0, verbose: bool = True,
                  min_generation_area: int | None = DEFAULT_MIN_GENERATION_AREA,
-                 references: list | None = None) -> np.ndarray:
+                 references: list | None = None, init_pass: bool = False) -> np.ndarray:
         """Text to image, or an edit when ``references`` (PIL RGB pictures, Picture 1 first) are given."""
         references = list(references or [])
         if len(references) > MAX_REFERENCES:
@@ -596,7 +627,8 @@ class H3ImageRunner:
             previous_cache = mx.set_cache_limit(int(mem.cache_gb * 1024**3))
 
         try:
-            image = self._generate(prompt, width, height, cw, ch, seed, verbose, references, meter, m)
+            image = self._generate(prompt, width, height, cw, ch, seed, verbose, references, meter, m,
+                                   init_pass=bool(init_pass))
         finally:
             m.update(meter.close())
             if previous_cache is not None:
@@ -608,19 +640,26 @@ class H3ImageRunner:
             print("memory: %s, peak footprint %.1f GB (%s)" % (mem.name, m["peak_footprint_gb"], parts), flush=True)
         return image
 
-    def _generate(self, prompt, width, height, cw, ch, seed, verbose, references, meter, m):
+    def _generate(self, prompt, width, height, cw, ch, seed, verbose, references, meter, m,
+                  init_pass: bool = False):
         from .h3_image_vae import decode_to_uint8, load_h3_image_vae, load_h3_image_vae_encoder
         from .load import load_dit
         from .text_encoder import MiniMaxH3TextEncoder
 
         mem = self.memory
+        use_init = bool(init_pass) and not references and not getattr(MiniMaxH3TextEncoder, "uses_gemma", False)
         meter.begin("text")
         started = time.perf_counter()
-        encoder = MiniMaxH3TextEncoder(self.text_dir, load_vision=bool(references), verbose=False,
+        encoder = MiniMaxH3TextEncoder(self.text_dir, load_vision=bool(references) or use_init, verbose=False,
                                        config_path=self.text_config, stream=mem.stream_text_encoder)
+        init_cond, init_tags = None, None
         if references:
             qwen_images = [bound_reference(img, *QWEN_SHORT_EDGE) for img in references]
             cond, tags = encoder.encode(prompt, qwen_images, label_format=EDIT_LABEL)
+        elif use_init:
+            init_cond, init_tags = encoder.encode(prompt, [init_conditioning_image()], label_format=EDIT_LABEL)
+            mx.eval(init_cond)
+            cond, tags = encoder.encode(prompt)
         else:
             cond, tags = encoder.encode(prompt)
         mx.eval(cond)
@@ -671,7 +710,8 @@ class H3ImageRunner:
 
         started = time.perf_counter()
         latents = denoise_h3_image(dit, cond, tags, ch, cw, cache, heads, seed=seed, verbose=verbose,
-                                   reference_rows=reference_rows, reference_grids=grids)
+                                   reference_rows=reference_rows, reference_grids=grids,
+                                   init_cond=init_cond, init_text_tags=init_tags)
         mx.eval(latents)
         m["denoise_seconds"] = time.perf_counter() - started
         m["step_seconds"] = list(getattr(denoise_h3_image, "last_step_seconds", []))
